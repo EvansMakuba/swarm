@@ -1,7 +1,6 @@
 # swarm
 Intelligent agent workers
 Prototype 1
-
 ---
 
 # Reddit Conversational CRM System
@@ -9,6 +8,8 @@ Prototype 1
 ## Overview
 
 A sophisticated Reddit account warming and engagement system that transforms traditional "fire and forget" comment posting into relationship-driven conversational marketing. The system uses Gemini models via OpenAI compatibility layer to generate contextually aware, persona-matched content while maintaining strict subreddit rule compliance.
+
+**Key Design Decision:** This system operates in **manual posting mode** — team members manually post content using their own Reddit accounts, while the system handles draft generation, conversation tracking, and reply monitoring.
 
 ---
 
@@ -18,14 +19,13 @@ A sophisticated Reddit account warming and engagement system that transforms tra
 
 | Module | Purpose | Trigger |
 |--------|---------|---------|
-| `InboxPoller` | Monitors comment replies and thread activity | Cron (every 5-15 minutes) |
-| `ThreadContextAssembler` | Builds conversation trees for context-aware responses | On reply detection |
-| `ContentGenerator` | Generates persona-matched, rule-compliant content | On gap detection or reply need |
+| `DraftCreator` | Generates initial comment drafts for team members to post | Manual command or gap detection |
+| `ManualWorkflowHandler` | Detects when team members paste live URLs into the sheet | Every 30 minutes |
+| `CommentPoller` | Polls published comments for replies (no inbox access needed) | Every 30 minutes |
+| `ContentGenerator` | Generates persona-matched, rule-compliant content | On draft creation or reply detection |
 | `GoogleSheetManager` | Interface for team dashboard and state tracking | Real-time sync |
 | `RuleCritic` | Validates content against subreddit rules | Pre-publication gate |
-| `PainPointExtractor` | Identifies community gaps and frustration signals | Daily background job |
-| `PersonaProfiler` | Maintains team member writing style profiles | One-time + periodic refresh |
-| `PromoLogic` | Manages "Earned Pitch" timing and depth tracking | Conversation-state driven |
+| `CRMStateManager` | SQLite backend for conversation persistence | Continuous |
 
 ---
 
@@ -34,11 +34,11 @@ A sophisticated Reddit account warming and engagement system that transforms tra
 | Component | Technology | Purpose |
 |-----------|------------|---------|
 | LLM | Gemini 1.5 Pro/Flash via OpenAI compatibility | Content generation |
-| Reddit API | PRAW 7.7+ | Data ingestion, posting, monitoring |
+| Reddit API | PRAW 7.7+ | Read public comments (no auth needed for polling) |
 | Spreadsheet | Google Sheets API v4 | Team dashboard and state management |
-| Orchestration | Python 3.11+ with asyncio | Async operations |
-| State Management | JSON file system + Google Sheets | Conversation persistence |
-| Scheduling | APScheduler / cron | Background job execution |
+| Orchestration | Python 3.11+ | Core logic |
+| State Management | SQLite | Conversation persistence |
+| Scheduling | APScheduler / cron | Background polling |
 | Environment | python-dotenv | Configuration management |
 
 ---
@@ -48,25 +48,33 @@ A sophisticated Reddit account warming and engagement system that transforms tra
 ### Tab 1: `TeamMembers`
 Column A starting at A2: Reddit usernames of team members.
 - Updated manually as team grows
-- Used for assignment and persona lookup
+- Used for assignment tracking
+
+| Column | Field | Description |
+|--------|-------|-------------|
+| A | Username | Reddit username |
+| B | Assigned Subs | Comma-separated subreddit list |
+| C | Karma Count | Engagement metric |
+| D | Dossier Count | Content pieces created |
+| E | OP Count | Original posts drafted |
 
 ### Tab 2: `ThreadDashboard` (Primary Interface)
 
 | Column | Field | Description |
 |--------|-------|-------------|
-| A | Thread ID | Unique identifier (Post ID + root comment ID) |
+| A | Thread ID | Unique identifier |
 | B | Team Member | Assigned Reddit username |
 | C | Subreddit | Target community |
 | D | Post Title | Original post title |
 | E | Post URL | Full Reddit URL |
-| F | Our First Comment ID | Depth 0 comment |
-| G | Current Depth | Integer (0=posted, 1=reply to us, 2=our reply, etc.) |
-| H | Status | `PENDING`, `AWAITING_REPLY`, `QUESTION_FLAGGED`, `PROMO_ELIGIBLE`, `THREAD_EXHAUSTED`, `ARCHIVED` |
-| I | Last Activity | Timestamp |
-| J | Urgency | `NORMAL`, `HIGH` (red flag for direct questions) |
-| K | Conversation JSON | Serialized thread context |
-| L | Draft Content | Pre-generated reply (if applicable) |
-| M | Live URL | Posted comment URL |
+| F | Our Comment ID | Reddit comment ID (extracted from live URL) |
+| G | Parent Comment ID | What we're replying to |
+| H | Current Depth | 0 = reply to post, 1 = reply to their reply, etc. |
+| I | Status | `PENDING`, `POSTED`, `AWAITING_REPLY`, `QUESTION_FLAGGED`, `PROMO_ELIGIBLE`, `THREAD_EXHAUSTED`, `ARCHIVED` |
+| J | Last Activity | ISO timestamp |
+| K | Urgency | `NORMAL` or `HIGH` (red highlight) |
+| L | Draft Content | Generated text for team member to post |
+| M | Live URL | URL pasted by team member after posting |
 | N | Brand Mentioned | Boolean |
 | O | Notes | Human team member notes |
 
@@ -84,47 +92,31 @@ Column A starting at A2: Reddit usernames of team members.
 | H | Assigned To | Team member (or blank) |
 | I | Status | `UNASSIGNED`, `ASSIGNED`, `DRAFTING`, `IN_DASHBOARD`, `POSTED`, `DECLINED` |
 
-### Tab 4: `PersonaProfiles` (Internal Reference)
-
-| Column | Field | Description |
-|--------|-------|-------------|
-| A | Reddit Username | Team member ID |
-| B | Writing Style JSON | Extracted linguistic patterns |
-| C | Typical Fragment Rate | Sentence structure preference |
-| D | Caps Usage Pattern | Title case vs lowercase |
-| E | Common Filler Words | "just", "honestly", etc. |
-| F | Average Post Length | Character count trends |
-| G | Last Updated | Profile refresh timestamp |
-
 ---
 
 ## Environment Variables
 
 ```bash
-# Reddit API Credentials
+# Reddit API Credentials (main account for reading only)
 REDDIT_CLIENT_ID=your_client_id
 REDDIT_CLIENT_SECRET=your_client_secret
-REDDIT_USER_AGENT=ConversationalCRM/1.0 by YourUsername
+REDDIT_USER_AGENT=ConversationalCRM/1.1 by YourUsername
 
 # Gemini/OpenAI Compatibility
 GEMINI_API_KEY=your_gemini_api_key
 GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 
 # Google Sheets
-GOOGLE_SHEETS_CREDENTIALS_PATH=/path/to/service_account.json
-GOOGLE_SHEET_ID=your_sheet_id
+GOOGLE_SHEETS_CREDENTIALS_PATH=./Credentials.json
+SHEET_ID=your_sheet_id
 
 # System Configuration
-POLL_INTERVAL_MINUTES=5
-MAX_CONVERSATION_DEPTH=4
-PROMO_MIN_DEPTH=2
+POLL_INTERVAL_MINUTES=30
 CRITIC_TEMPERATURE=0.1
 GENERATOR_TEMPERATURE=0.7
 
 # Brand Configuration
 BRAND_NAME=Ube Superfood
-BRAND_PAIN_POINTS_JSON=./config/pain_points.json
-SUBREDDIT_RULES_CACHE=./cache/subreddit_rules.json
 ```
 
 ---
@@ -136,104 +128,109 @@ reddit_conversational_crm/
 ├── README.md
 ├── requirements.txt
 ├── .env.example
+├── Credentials.json              # Google service account (gitignored)
+├── crm_state.db                  # SQLite database (gitignored)
+├── crm.log                       # Application logs
 ├── config/
 │   ├── pain_points.json          # Brand pain point mappings
-│   ├── subreddit_targets.json    # Monitored communities
 │   └── generation_prompts/       # LLM prompt templates
+│       ├── depth_0_organic.txt
 │       ├── depth_1_organic.txt
 │       ├── depth_2_promo.txt
-│       ├── rule_critic.txt
-│       └── pain_point_extractor.txt
+│       └── rule_critic.txt
+├── research_output_*.json        # Brand context files (loaded dynamically)
 ├── src/
 │   ├── __init__.py
-│   ├── main.py                   # Entry point and orchestration
-│   ├── poller.py                 # InboxPoller implementation
-│   ├── context_assembler.py      # ThreadContextAssembler
+│   ├── main.py                   # Entry point
+│   ├── state_manager.py          # CRMStateManager (SQLite)
+│   ├── sheet_manager.py          # GoogleSheetManager
 │   ├── content_generator.py      # Gemini/OpenAI interface
-│   ├── sheet_manager.py          # Google Sheets API wrapper
-│   ├── rule_critic.py            # Content validation layer
-│   ├── pain_point_extractor.py   # Gap discovery engine
-│   ├── persona_profiler.py       # Writing style analysis
-│   └── promo_logic.py            # Earned pitch timing
-├── cache/
-│   ├── subreddit_rules/          # Cached PRAW rule objects
-│   ├── comment_trees/            # Serialized conversations
-│   └── persona_profiles/         # Team member style JSONs
-├── logs/
-│   └── app.log
+│   ├── rule_critic.py            # Content validation
+│   ├── comment_poller.py         # 30-minute reply polling
+│   ├── manual_workflow.py        # URL detection and status updates
+│   └── draft_creator.py          # Initial draft generation
 └── tests/
-    ├── test_poller.py
-    ├── test_context_assembler.py
-    ├── test_rule_critic.py
-    └── test_sheet_manager.py
+    └── test_*.py
 ```
 
 ---
 
 ## Key Workflows
 
-### Workflow 1: Gap Discovery to Dashboard
+### Workflow 1: Initial Draft Creation to Sheet
 
 ```
-PainPointExtractor (daily cron)
+DraftCreator (manual command or gap detection)
     ↓
-Scrape top growing threads in target subreddits
+Generate organic comment (depth 0, no brand mention)
     ↓
-LLM filter for "struggle markers"
+RuleCritic validates content
     ↓
-Cross-reference with brand pain_points.json
+Save to ThreadDashboard with status PENDING
     ↓
-High match (>70 score)? → Add to GapQueue
-    ↓
-Human review or auto-assign to team member
-    ↓
-Push to ThreadDashboard with status PENDING
+Team member sees draft in sheet
 ```
 
-### Workflow 2: Reply Detection to Response
+### Workflow 2: Manual Posting and URL Entry
 
 ```
-InboxPoller (every 5 min)
+Team member copies draft from sheet
     ↓
-Check all Comment IDs in ThreadDashboard with status AWAITING_REPLY
+Logs into their own Reddit account
     ↓
-New reply detected?
+Posts comment manually
     ↓
-ThreadContextAssembler builds conversation tree
+Copies live comment URL
     ↓
-Detect if direct question (contains "?" or "how/what/when/why")
+Pastes URL into ThreadDashboard (column M)
     ↓
-Question detected → Flag HIGH urgency, color RED in sheet
+ManualWorkflowHandler detects URL (next 30-min cycle)
     ↓
-Check conversation depth
+Extracts comment ID from URL
     ↓
-Depth < PROMO_MIN_DEPTH? → Generate organic reply
+Updates status to POSTED
     ↓
-Depth >= PROMO_MIN_DEPTH and positive sentiment? → Generate promo-eligible reply
-    ↓
-RuleCritic validates against subreddit rules
-    ↓
-Pass? → Update ThreadDashboard with draft, status AWAITING_REPLY
-    ↓
-Human team member reviews, posts, pastes URL
-    ↓
-Update status to THREAD_EXHAUSTED or continue monitoring
+CommentPoller starts monitoring this comment
 ```
 
-### Workflow 3: Thread Exhaustion Detection
+### Workflow 3: Reply Detection and Follow-up Draft
 
 ```
-New reply posted by team member
+CommentPoller (every 30 minutes)
     ↓
-LLM analyzes sentiment of parent comment
+Fetch all comments with status POSTED/AWAITING_REPLY/PROMO_ELIGIBLE
     ↓
-Indicators of closure? ("thanks", "will check", "appreciate it", thumbs up emoji)
+For each comment, fetch from Reddit API (public read)
     ↓
-Mark ThreadDashboard row as THREAD_EXHAUSTED
+Check for new replies not in database
     ↓
-Stop polling this thread
+New reply found?
     ↓
-Archive conversation JSON for training data
+Save reply to database
+    ↓
+Analyze: Question? Closure? Continue?
+    ↓
+Generate follow-up draft (organic or promo based on depth)
+    ↓
+Update ThreadDashboard with new draft and status
+    ↓
+Team member posts reply, pastes URL, cycle continues
+```
+
+### Workflow 4: Conversation Closure
+
+```
+New reply analyzed
+    ↓
+Closure indicators detected? ("thanks", "will try", "👍")
+    ↓
+Depth >= 2?
+    ↓
+Mark THREAD_EXHAUSTED
+    ↓
+Stop polling
+    ↓
+Archive conversation JSON
 ```
 
 ---
@@ -258,24 +255,24 @@ The brand is a tool in a broader workflow, not the hero.
 
 ## Conversation Depth States
 
-| Depth | State | Description | Promo Allowed |
-|-------|-------|-------------|---------------|
-| 0 | First Comment Posted | Our initial organic comment | No |
-| 1 | Reply Received | Redditor responded to us | No |
-| 2 | Our Reply (Promo Eligible) | Earned pitch opportunity | Yes, if sentiment positive |
-| 3+ | Deep Thread | Relationship established | Yes, natural mention |
-| Exhausted | Thread Closed | Natural conclusion reached | N/A |
+| Depth | State | Description | Brand Mention Allowed |
+|-------|-------|-------------|---------------------|
+| 0 | First Comment | Reply to original post | No |
+| 1 | Reply to Them | They replied, we respond | No |
+| 2+ | Earned Pitch | Relationship established | Yes, if sentiment positive |
+| Exhausted | Thread Closed | Natural conclusion | N/A |
 
 ---
 
 ## Safety and Compliance Features
 
-1. **Rate Limiting**: Respects Reddit API limits (60 requests/minute for read, varies for write)
-2. **Duplicate Detection**: Prevents double-posting via comment ID tracking
-3. **Subreddit Rule Caching**: Refreshes rules every 24 hours via PRAW
-4. **Human-in-the-Loop**: All posts require manual URL confirmation before state advancement
-5. **Audit Trail**: Complete conversation history preserved in JSON
-6. **No Affiliate Links**: System rejects any URL containing referral parameters
+1. **No Team Member Credentials Required** — System only needs main Reddit account for reading public comments
+2. **Human-in-the-Loop** — All posts require manual action by team member
+3. **Rate Limiting** — Respects Reddit API limits (30-minute polling intervals)
+4. **Duplicate Detection** — Prevents double-posting via comment ID tracking
+5. **Subreddit Rule Caching** — Refreshes rules every 24 hours
+6. **Audit Trail** — Complete conversation history preserved in SQLite
+7. **No Affiliate Links** — System rejects any URL containing referral parameters
 
 ---
 
@@ -296,18 +293,18 @@ cp .env.example .env
 # Set up Google Sheets service account
 # 1. Create project in Google Cloud Console
 # 2. Enable Google Sheets API
-# 3. Create service account, download JSON key
+# 3. Create service account, download JSON key as Credentials.json
 # 4. Share your sheet with service account email
-# 5. Set GOOGLE_SHEETS_CREDENTIALS_PATH in .env
+# 5. Set SHEET_ID in .env
 
-# Initialize team member profiles
-python src/persona_profiler.py --init
+# Initialize database
+python -c "from src.state_manager import CRMStateManager; CRMStateManager()"
 
-# Run first-time setup
-python src/main.py --setup
+# Add team members to TeamMembers tab manually, or:
+python src/main.py --sync-team
 
-# Start system
-python src/main.py --mode=full
+# Run system
+python src/main.py
 ```
 
 ---
@@ -315,41 +312,73 @@ python src/main.py --mode=full
 ## Command Line Operations
 
 ```bash
-# Run specific module
-python src/main.py --mode=poller          # Only poll for replies
-python src/main.py --mode=extractor       # Only run gap discovery
-python src/main.py --mode=sheet-sync      # Sync dashboard state
+# Run main polling loop
+python src/main.py
 
-# Manual operations
-python src/main.py --assign-gap=GAP_ID --to=USERNAME
-python src/main.py --force-refresh-rules=SUBREDDIT_NAME
-python src/main.py --archive-exhausted
+# Create draft for specific post
+python src/main.py --create-draft --url="https://reddit.com/r/..." --team-member="username" --subreddit="subreddit"
 
-# Development
-python src/main.py --dry-run              # Generate but don't post
-python src/main.py --verbose              # Full logging
+# Force poll now (don't wait 30 minutes)
+python src/main.py --poll-now
+
+# Sync team members from sheet to database
+python src/main.py --sync-team
+
+# Archive exhausted threads
+python src/main.py --archive
+
+# Development mode (no sheet writes)
+python src/main.py --dry-run
+
+# Verbose logging
+python src/main.py --verbose
 ```
 
 ---
 
 ## Monitoring and Observability
 
-- **Structured Logging**: JSON logs to `logs/app.log` with rotation
+- **Structured Logging**: JSON logs to `crm.log` with rotation
 - **Sheet-Based Alerts**: HIGH urgency rows highlighted in red
-- **Metrics Dashboard**: Optional Prometheus metrics for:
-  - Conversations per day
-  - Average thread depth
-  - Promo mention rate
-  - Rule critic rejection rate
+- **Manual Dashboard**: Team members see all assignments in Google Sheet
+
+---
+
+## Critical Design Notes
+
+### Why Manual Posting?
+
+The system does **not** store Reddit credentials for team members. This is intentional:
+
+1. **Security** — No password storage or OAuth tokens for multiple accounts
+2. **Authenticity** — Team members use their own accounts with established history
+3. **Compliance** — Reddit TOS prohibits automated posting; manual posting keeps us compliant
+4. **Flexibility** — Team members can edit drafts before posting for personal voice matching
+
+### How Comment Polling Works
+
+Without inbox access, the system polls public comments:
+
+1. When team member posts and pastes URL, we extract the comment ID
+2. Every 30 minutes, we fetch that comment via Reddit API (public endpoint)
+3. We check the `.replies` attribute for new responses
+4. New replies trigger draft generation for follow-up
+
+This works because:
+- Reddit comment IDs are public
+- Comment replies are public data
+- No authentication needed to read public comments
+- We only need to track which comments we've already seen
 
 ---
 
 ## Next Steps for Implementation
 
-1. **Phase 1**: Core infrastructure (Sheet manager, Poller, Context assembler)
-2. **Phase 2**: Content generation with Rule Critic
-3. **Phase 3**: Pain point extraction and gap queue
-4. **Phase 4**: Persona profiler and style matching
-5. **Phase 5**: Full automation with human oversight
+1. **Phase 1**: Core infrastructure (Sheet manager, State manager, Draft creator)
+2. **Phase 2**: Comment poller and manual workflow handler
+3. **Phase 3**: Content generation with Rule Critic
+4. **Phase 4**: Gap discovery engine (optional enhancement)
+5. **Phase 5**: Persona profiler for style matching (optional enhancement)
 
 ---
+
